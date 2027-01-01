@@ -16,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/signal/done"
+	"github.com/xtls/xray-core/proxy/autoselect"
 )
 
 type MetricsHandler struct {
@@ -135,6 +136,8 @@ func isClosedListenerError(err error) bool {
 func (p *MetricsHandler) httpHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/debug/vars", p.handleDebugVars)
+	mux.HandleFunc("/autoselect/pin", p.handleAutoSelectPin)
+	mux.HandleFunc("/autoselect/kick", p.handleAutoSelectKick)
 	mux.HandleFunc("/debug/pprof/", pprof.Index)
 	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
 	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
@@ -155,6 +158,7 @@ func (p *MetricsHandler) handleDebugVars(w http.ResponseWriter, r *http.Request)
 	})
 	vars["stats"] = marshalJSON(p.stats())
 	vars["observatory"] = marshalJSON(p.observatoryStatus())
+	vars["autoselect"] = marshalJSON(autoselect.Statuses())
 
 	payload, err := json.Marshal(vars)
 	if err != nil {
@@ -162,6 +166,40 @@ func (p *MetricsHandler) handleDebugVars(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	w.Write(payload)
+}
+
+// handleAutoSelectPin pins (or, with an empty member, unpins) one autoselect
+// member. NarcicGateway's separated Xray process uses it instead of the old
+// libv2ray autoSelectPin binding; the metrics listener is loopback-only in
+// the generated config.
+func (p *MetricsHandler) handleAutoSelectPin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	group := r.URL.Query().Get("group")
+	member := r.URL.Query().Get("member")
+	if group == "" {
+		http.Error(w, "group is required", http.StatusBadRequest)
+		return
+	}
+	if !autoselect.PinMember(group, member) {
+		http.Error(w, "autoselect group or member not found", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Write(marshalJSON(autoselect.Statuses()))
+}
+
+// handleAutoSelectKick tells every autoselect group the network changed.
+func (p *MetricsHandler) handleAutoSelectKick(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	autoselect.KickAll()
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Write(marshalJSON(autoselect.Statuses()))
 }
 
 func marshalJSON(value interface{}) json.RawMessage {
