@@ -12,6 +12,7 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/proxy"
+	"github.com/xtls/xray-core/proxy/autoselect"
 	"github.com/xtls/xray-core/proxy/dns"
 	"github.com/xtls/xray-core/proxy/dokodemo"
 	"github.com/xtls/xray-core/proxy/freedom"
@@ -69,6 +70,7 @@ var ProxyInbounds = map[string]ProxyInboundCreator{
 
 // ProxyOutbounds maps protobuf message names to outbound creators. Update it before creating instances or handlers.
 var ProxyOutbounds = map[string]ProxyOutboundCreator{
+	serial.GetMessageType((*autoselect.Config)(nil)):             outboundCreator(autoselect.New),
 	serial.GetMessageType((*dns.Config)(nil)):                    outboundCreator(dns.New),
 	serial.GetMessageType((*freedom.Config)(nil)):                outboundCreator(freedom.New),
 	serial.GetMessageType((*http.ClientConfig)(nil)):             outboundCreator(http.NewClient),

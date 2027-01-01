@@ -158,43 +158,15 @@ func (h *Handler) Dispatch(ctx context.Context, link *buf.Link) {
 	stop := context.AfterFunc(h.Ctx, abort)
 	defer stop()
 
-	ob := session.OutboundFromContext(ctx)
-	ob.Name = h.Proxy.Name()
-	if h.senderSettings != nil && h.senderSettings.TargetStrategy.HasStrategy() && ob.Target.Address.Family().IsDomain() {
-		if session.SkipDNSResolveFromContext(ctx) {
-			errors.LogInfo(ctx, "bypassing targetStrategy ", h.senderSettings.TargetStrategy, " for ", ob.Target, "; preserving target domain")
-		} else {
-			strategy := h.senderSettings.TargetStrategy
-			if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil {
-				strategy = strategy.GetDynamicStrategy(ob.OriginalTarget.Address.Family())
-			}
-			ips, err := internet.LookupForIP(ctx, ob.Target.Address.Domain(), strategy, nil)
-			if err != nil {
-				errors.LogInfoInner(ctx, err, "failed to resolve ip for target ", ob.Target.Address.Domain())
-				if h.senderSettings.TargetStrategy.ForceIP() {
-					err := errors.New("failed to resolve ip for target ", ob.Target.Address.Domain()).Base(err)
-					session.SubmitOutboundErrorToOriginator(ctx, err)
-					if stop() {
-						abort()
-					}
-					return
-				}
-			} else {
-				unchangedDomain := ob.Target.Address.Domain()
-				ob.Target.Address = net.IPAddress(ips[dice.Roll(len(ips))])
-				errors.LogInfo(ctx, "target: ", unchangedDomain, " resolved to: ", ob.Target.Address.String())
-			}
+	link, err := h.prepareLink(ctx, link)
+	if err != nil {
+		session.SubmitOutboundErrorToOriginator(ctx, err)
+		if stop() {
+			abort()
 		}
+		return
 	}
-	if h.senderSettings != nil && h.senderSettings.Via != nil {
-		h.SetOutboundGateway(ctx, ob)
-	}
-	if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil && ob.OriginalTarget.Address != ob.Target.Address {
-		link.Reader = &buf.EndpointOverrideReader{Reader: link.Reader, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address}
-		link.Writer = &buf.EndpointOverrideWriter{Writer: link.Writer, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address}
-	}
-
-	err := h.Proxy.Process(ctx, link)
+	err = h.Proxy.Process(ctx, link)
 	if !stop() {
 		return
 	}
@@ -225,6 +197,62 @@ func (h *Handler) Dispatch(ctx context.Context, link *buf.Link) {
 		}
 	}
 	common.Interrupt(reader)
+}
+
+// prepareLink applies the per-connection outbound preparation shared by Dispatch and
+// ProcessLink: naming the outbound, target resolution per targetStrategy, the Via gateway and
+// the UDP endpoint override. It returns the link to process, which may wrap the given one.
+func (h *Handler) prepareLink(ctx context.Context, link *buf.Link) (*buf.Link, error) {
+	ob := session.OutboundFromContext(ctx)
+	ob.Name = h.Proxy.Name()
+	if h.senderSettings != nil && h.senderSettings.TargetStrategy.HasStrategy() && ob.Target.Address.Family().IsDomain() {
+		if session.SkipDNSResolveFromContext(ctx) {
+			errors.LogInfo(ctx, "bypassing targetStrategy ", h.senderSettings.TargetStrategy, " for ", ob.Target, "; preserving target domain")
+		} else {
+			strategy := h.senderSettings.TargetStrategy
+			if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil {
+				strategy = strategy.GetDynamicStrategy(ob.OriginalTarget.Address.Family())
+			}
+			ips, err := internet.LookupForIP(ctx, ob.Target.Address.Domain(), strategy, nil)
+			if err != nil {
+				errors.LogInfoInner(ctx, err, "failed to resolve ip for target ", ob.Target.Address.Domain())
+				if h.senderSettings.TargetStrategy.ForceIP() {
+					return nil, errors.New("failed to resolve ip for target ", ob.Target.Address.Domain()).Base(err)
+				}
+			} else {
+				unchangedDomain := ob.Target.Address.Domain()
+				ob.Target.Address = net.IPAddress(ips[dice.Roll(len(ips))])
+				errors.LogInfo(ctx, "target: ", unchangedDomain, " resolved to: ", ob.Target.Address.String())
+			}
+		}
+	}
+	if h.senderSettings != nil && h.senderSettings.Via != nil {
+		h.SetOutboundGateway(ctx, ob)
+	}
+	if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil && ob.OriginalTarget.Address != ob.Target.Address {
+		link = &buf.Link{
+			Reader: &buf.EndpointOverrideReader{Reader: link.Reader, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address},
+			Writer: &buf.EndpointOverrideWriter{Writer: link.Writer, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address},
+		}
+	}
+
+	return link, nil
+}
+
+// ProcessLink runs one connection through this handler's proxy without taking ownership of the
+// link: on return the link is neither closed nor interrupted, and the error is handed back
+// instead of being logged. It is what lets the autoselect group (proxy/autoselect) move a client
+// connection to another member after this one failed. Target resolution, the Via gateway and
+// the UDP endpoint override are applied as in Dispatch.
+func (h *Handler) ProcessLink(ctx context.Context, link *buf.Link) error {
+	if h.Ctx.Err() != nil {
+		return h.Ctx.Err()
+	}
+	link, err := h.prepareLink(ctx, link)
+	if err != nil {
+		return err
+	}
+	return h.Proxy.Process(ctx, link)
 }
 
 // NewDialContext creates a separate session for a proxy's own connections.
@@ -275,8 +303,12 @@ func (h *Handler) WrapStatConn(conn stat.Connection) stat.Connection {
 	return conn
 }
 
-// Start implements common.Runnable.
+// Start implements common.Runnable. A proxy that is itself runnable (the autoselect group
+// starts probing here, once the instance and its member outbounds exist) is started with it.
 func (h *Handler) Start() error {
+	if r, ok := h.Proxy.(common.Runnable); ok {
+		return r.Start()
+	}
 	return nil
 }
 

@@ -16,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/signal/done"
+	"github.com/xtls/xray-core/proxy/autoselect"
 )
 
 type MetricsHandler struct {
@@ -155,6 +156,7 @@ func (p *MetricsHandler) handleDebugVars(w http.ResponseWriter, r *http.Request)
 	})
 	vars["stats"] = marshalJSON(p.stats())
 	vars["observatory"] = marshalJSON(p.observatoryStatus())
+	vars["autoselect"] = marshalJSON(autoselect.Statuses())
 
 	payload, err := json.Marshal(vars)
 	if err != nil {
